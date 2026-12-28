@@ -20,14 +20,16 @@ import java.util.concurrent.*;
 public class MainActivity extends Activity {
     private static final String ENDPOINT="https://photo-enhancer.classicfoo.com/v1/plan";
     private static final String SETUP="https://insta.classicfoo.com/owner/photo-enhancer";
-    private static final int PICK=101;
+    private static final int PICK=101, WRITE_REQUEST=102;
     private final ExecutorService work=Executors.newSingleThreadExecutor();
     private TextView status, details, heading;
     private ImageView image;
     private Button choose, compare, save, overwrite, setup;
     private Switch ai;
     private Bitmap originalPreview, enhancedPreview;
-    private Uri selected;
+    private Uri selected, mediaWriteUri;
+    private boolean directWrite, hasChanges;
+    private String sourceDigest;
     private File enhancedFile;
     private String mime, originalName;
     private long originalBytes;
@@ -104,9 +106,22 @@ public class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int code,Intent data){
         super.onActivityResult(request,code,data);
+        if(request==WRITE_REQUEST){
+            if(code==RESULT_OK&&mediaWriteUri!=null&&enhancedFile!=null)doOverwrite(mediaWriteUri);
+            else status.setText("Original unchanged. You can save a copy instead.");
+            return;
+        }
         if(request!=PICK||code!=RESULT_OK||data==null||data.getData()==null)return;
         Uri uri=data.getData();int flags=data.getFlags();
-        canOverwrite=(flags&Intent.FLAG_GRANT_WRITE_URI_PERMISSION)!=0&&supportsWrite(uri);
+        directWrite=(flags&Intent.FLAG_GRANT_WRITE_URI_PERMISSION)!=0&&supportsWrite(uri);
+        mediaWriteUri=null;
+        if(!directWrite&&android.os.Build.VERSION.SDK_INT>=30){
+            try{
+                Uri mapped=MediaStore.getMediaUri(this,uri);
+                if(mapped!=null&&"media".equals(mapped.getAuthority()))mediaWriteUri=mapped;
+            }catch(Exception ignored){}
+        }
+        canOverwrite=directWrite||mediaWriteUri!=null;
         try{getContentResolver().takePersistableUriPermission(uri,flags& (Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}catch(Exception ignored){}
         process(uri);
     }
@@ -120,7 +135,7 @@ public class MainActivity extends Activity {
         compare.setVisibility(enhancedPreview!=null&&!busy?View.VISIBLE:View.GONE);
         save.setVisibility(enhancedFile!=null&&!busy?View.VISIBLE:View.GONE);
         save.setEnabled(!saved);
-        overwrite.setVisibility(enhancedFile!=null&&!busy&&canOverwrite&&("image/jpeg".equals(mime)||"image/png".equals(mime))?View.VISIBLE:View.GONE);
+        overwrite.setVisibility(enhancedFile!=null&&!busy&&hasChanges&&canOverwrite&&("image/jpeg".equals(mime)||"image/png".equals(mime))?View.VISIBLE:View.GONE);
         overwrite.setEnabled(!saved);
     }
     private void toggle(){
@@ -145,12 +160,13 @@ public class MainActivity extends Activity {
                 try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){
                     if(cursor!=null&&cursor.moveToFirst()){if(!cursor.isNull(0))name=cursor.getString(0);if(!cursor.isNull(1))size=cursor.getLong(1);}
                 }catch(Exception ignored){}
+                final String digest=digest(uri);
                 // Decode at actual resolution, with EXIF orientation applied by ImageDecoder.
                 full=ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(),uri),(decoder,info,source)->{
                     long pixels=(long)info.getSize().getWidth()*info.getSize().getHeight();
                     long max=Runtime.getRuntime().maxMemory();
                     if(pixels>Math.min(100_000_000L,(max-50*1024*1024L)/5L))throw new IllegalArgumentException("Photo is too large for available memory at full resolution.");
-                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);decoder.setMutableRequired(true);
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);decoder.setMutableRequired(true);decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
                 });
                 int w=full.getWidth(),h=full.getHeight();
                 before=scaledCopy(full,1200);
@@ -172,15 +188,31 @@ public class MainActivity extends Activity {
                 after=scaledCopy(full,1200);
                 boolean png="image/png".equals(type);
                 result=File.createTempFile("enhanced-",png?".png":".jpg",getCacheDir());
-                try(OutputStream out=new FileOutputStream(result)){if(!full.compress(png?Bitmap.CompressFormat.PNG:Bitmap.CompressFormat.JPEG,96,out))throw new IOException("Could not encode photo");}
-                if(!png&&"image/jpeg".equals(type))copyExif(uri,result);
+                if(!plan.apply && ("image/jpeg".equals(type)||png)){
+                    try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(result)){
+                        if(in==null)throw new IOException("Cannot read original");transfer(in,out);
+                    }
+                }else{
+                    encode(full,result,png,96);
+                    if(!png&&size>0){
+                        // Keep high quality while avoiding unnecessary file-size inflation.
+                        for(int quality:new int[]{94,92,90}){
+                            if(result.length()<=size*1.25)break;
+                            encode(full,result,false,quality);
+                        }
+                    }
+                    if(!png&&"image/jpeg".equals(type))copyExif(uri,result);
+                    BitmapFactory.Options check=new BitmapFactory.Options();
+                    check.inJustDecodeBounds=true;BitmapFactory.decodeFile(result.getPath(),check);
+                    if(check.outWidth!=w||check.outHeight!=h)throw new IOException("Enhanced dimensions differ from original");
+                }
                 final long bytes=result.length();
                 final Bitmap finalBefore=before,finalAfter=after;final File finalResult=result;
                 final String finalName=name, finalType=type;final long sourceBytes=size;
                 full.recycle();full=null;
                 ui(()->{
                     originalPreview=finalBefore;enhancedPreview=finalAfter;enhancedFile=finalResult;
-                    mime=finalType;originalName=finalName;originalBytes=sourceBytes;width=w;height=h;
+                    mime=finalType;originalName=finalName;originalBytes=sourceBytes;width=w;height=h;sourceDigest=digest;hasChanges=selectedPlan.apply;
                     image.setImageBitmap(finalAfter);busy=false;
                     status.setText(modeText+" · "+(selectedPlan.apply?selectedPlan.reason:"Already looks balanced"));
                     details.setText(w+" × "+h+" px · "+formatBytes(sourceBytes)+" → "+formatBytes(bytes));buttons();
@@ -190,6 +222,17 @@ public class MainActivity extends Activity {
                 String reason=e.getMessage();ui(()->{busy=false;status.setText(reason==null?"Cannot process this photo at full resolution.":reason);buttons();});
             }
         });
+    }
+    private void encode(Bitmap full,File result,boolean png,int quality)throws IOException{
+        try(OutputStream out=new FileOutputStream(result)){if(!full.compress(png?Bitmap.CompressFormat.PNG:Bitmap.CompressFormat.JPEG,quality,out))throw new IOException("Could not encode photo");}
+    }
+    private String digest(Uri uri)throws Exception{
+        java.security.MessageDigest sha=java.security.MessageDigest.getInstance("SHA-256");
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new IOException("Cannot read photo");
+            byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1)sha.update(buffer,0,n);
+        }
+        StringBuilder hex=new StringBuilder();for(byte b:sha.digest())hex.append(String.format(Locale.US,"%02x",b&255));return hex.toString();
     }
     private Bitmap scaledCopy(Bitmap source,int edge){
         double scale=Math.min(1.0,edge/(double)Math.max(source.getWidth(),source.getHeight()));
@@ -265,13 +308,25 @@ public class MainActivity extends Activity {
         if(busy||enhancedFile==null||!canOverwrite||saved)return;
         new AlertDialog.Builder(this).setTitle("Replace original?")
             .setMessage("This changes the selected photo in place. A backup is kept in this app's private storage in case the write fails. Save a copy instead if you want both photos.")
-            .setNegativeButton("Cancel",null).setPositiveButton("Overwrite",(d,w)->doOverwrite()).show();
+            .setNegativeButton("Cancel",null).setPositiveButton("Overwrite",(d,w)->requestOverwrite()).show();
     }
-    private void doOverwrite(){
-        busy=true;buttons();status.setText("Backing up original…");File file=enhancedFile;Uri dest=selected;
+    private void requestOverwrite(){
+        if(directWrite){doOverwrite(selected);return;}
+        if(android.os.Build.VERSION.SDK_INT>=30&&mediaWriteUri!=null){
+            try{
+                PendingIntent consent=MediaStore.createWriteRequest(getContentResolver(),java.util.Collections.singletonList(mediaWriteUri));
+                startIntentSenderForResult(consent.getIntentSender(),WRITE_REQUEST,null,0,0,0);
+                return;
+            }catch(Exception ignored){}
+        }
+        status.setText("This source doesn't allow overwrite. Save a copy instead.");
+    }
+    private void doOverwrite(Uri dest){
+        busy=true;buttons();status.setText("Backing up original…");File file=enhancedFile;
         work.execute(()->{
             File backup=null;boolean ready=false;
             try{
+                if(!digest(dest).equals(sourceDigest))throw new IOException("Original changed since selection");
                 File folder=new File(getFilesDir(),"overwrite-backups");if(!folder.exists()&&!folder.mkdirs())throw new IOException("Could not make backup");
                 backup=File.createTempFile("original-", "image/png".equals(mime)?".png":".jpg",folder);
                 try(InputStream in=getContentResolver().openInputStream(dest);FileOutputStream out=new FileOutputStream(backup)){if(in==null)throw new IOException("Cannot read original");transfer(in,out);out.getFD().sync();}
